@@ -44,43 +44,72 @@ def rename_folder_and_files_UsedForMerge(acq_dir: Path, logger: logging.Logger, 
     return status,renamed_files
 
 def concatenate_data_files(data_files: list[Path], logger: logging.Logger):
-    """Concatenate multiple UVP data files into header lines and data records (tuples with a data line and its source acquisition sequence identifier)."""
+    """Concatenate multiple UVP data files.
+
+    Returns:
+    - header_lines: default header [HW, "", ACQ, ""] taken from the first file that has both lines,
+    - data_records: tuples (data line, source acquisition identifier),
+    - headers_by_source: header [HW, "", ACQ, ""] of each source acquisition, so that each merged file
+      can use the acquisition parameters of its own acquisitions (they may change over time).
+    """
     if not data_files:
-        return [], []
+        return [], [], {}
 
     data_files = sorted(data_files)
 
-    # Find HW and ACQ lines from the first file and build the header from them
-    hw_line = acq_line = None
-    i=0
-    while (not hw_line or not acq_line) and i < len(data_files):
-        with open(data_files[i], "r") as f:
+    header_lines = None
+    headers_by_source = {}
+    data_records = []
+
+    for file_path in data_files:
+        source_acquisition_id = file_path.stem.removesuffix("_UsedForMerge_data")
+        hw_line = acq_line = None
+        with open(file_path, "r") as f:
             for line in f.read().splitlines():
                 if line.startswith("HW"):
                     hw_line = line
                 elif line.startswith("ACQ"):
                     acq_line = line
-            if hw_line is None or acq_line is None:
-                logger.warning("HW or ACQ line not found in %s, trying to get them from next data file", data_files[i])
-        i += 1
-    
-    if hw_line is None or acq_line is None:
-        logger.error("Unable to find HW and ACQ lines in input files")
-        return [], []
-
-    header_lines = [hw_line, "", acq_line, ""]
-
-    # Extract data lines from all files
-    data_records = []
-    for file_path in data_files:
-        source_acquisition_id = file_path.stem.removesuffix("_UsedForMerge_data")
-        with open(file_path, "r") as f:
-            lines = f.read().splitlines()
-            for line in lines:
-                if line and not (line.startswith("HW") or line.startswith("ACQ")):
+                elif line:
                     data_records.append((line, source_acquisition_id))
 
-    return header_lines, data_records
+        if hw_line is None or acq_line is None:
+            logger.warning("HW or ACQ line not found in %s, the default header will be used for its data", file_path)
+            continue
+
+        headers_by_source[source_acquisition_id] = [hw_line, "", acq_line, ""]
+        if header_lines is None:
+            header_lines = headers_by_source[source_acquisition_id]
+
+    if header_lines is None:
+        logger.error("Unable to find HW and ACQ lines in input files")
+        return [], [], {}
+
+    return header_lines, data_records, headers_by_source
+
+
+def acq_signature(acq_line: str) -> str:
+    """ACQ line without its last field (which changes at every acquisition), used to compare acquisition configurations."""
+    return ",".join(acq_line.strip().rstrip(";").split(",")[:-1])
+
+
+def add_headers_to_bins(split_dict: dict, headers_by_source: dict, default_header: list[str], logger: logging.Logger):
+    """Prepend to each merged bin the HW/ACQ header of its first (earliest) source acquisition.
+    Warn when a bin mixes acquisitions with different acquisition parameters."""
+    for key, bin_data in split_dict.items():
+        sources = list(bin_data["sources"])  # insertion order = chronological order
+        headers = [headers_by_source.get(source, default_header) for source in sources]
+        header = headers[0]
+
+        signatures = {acq_signature(h[2]) for h in headers}
+        if len(signatures) > 1:
+            logger.warning(
+                "Merged period %s mixes %d different ACQ configurations, using the ACQ line of its first acquisition (%s): %s",
+                key, len(signatures), sources[0], " | ".join(sorted(signatures)))
+
+        bin_data["lines"] = header + bin_data["lines"]
+
+    return split_dict
 
 def get_min_datetime_from_data_records(data_records: list[tuple[str, str]]):
     """Return the earliest datetime found in UVP data records as YYYYMMDD-HHMMSS."""
@@ -104,11 +133,13 @@ def get_min_datetime_from_data_records(data_records: list[tuple[str, str]]):
 
 
 
-def split_data(header_lines: list[str], data_records: list[tuple[str, str]], time_step: float, start_datetime: str):
-    """Split concatenated data (output from concatenate_data_files function) using a start datetime and a time step in hours."""
-    
+def split_data(data_records: list[tuple[str, str]], time_step: float, start_datetime: str):
+    """Split concatenated data (output from concatenate_data_files function) using a start datetime and a time step in hours.
+    Headers are added afterwards with add_headers_to_bins."""
+
     # Initialize a dictionary to store data for each time step
-    split_dict = defaultdict(lambda: {"lines": header_lines.copy(), "sources": set()})
+    # "sources" is a dict used as an ordered set (keeps chronological order of acquisitions)
+    split_dict = defaultdict(lambda: {"lines": [], "sources": {}})
     start_datetime = datetime.strptime(start_datetime, '%Y%m%d-%H%M%S')
     time_step = float(time_step)
 
@@ -133,7 +164,7 @@ def split_data(header_lines: list[str], data_records: list[tuple[str, str]], tim
         time_step_index = int(time_difference / time_step)
         # Append the data to the corresponding time step in the dictionary
         split_dict[time_step_index]["lines"].append(line)
-        split_dict[time_step_index]["sources"].add(source)
+        split_dict[time_step_index]["sources"].setdefault(source)
 
     return dict(split_dict)
 
@@ -175,9 +206,10 @@ def write_splitted_data(splitted_data: dict, output_folder: Path, time_step: flo
     return merged_files
                     
         
-def split_data_by_day(data_records: list[tuple[str, str]], header_lines : list[str], start_datetime: str):
-    """Split UVP data lines by day."""
-    split_dict = defaultdict(lambda: {"lines": header_lines.copy(), "sources": set()})
+def split_data_by_day(data_records: list[tuple[str, str]], start_datetime: str):
+    """Split UVP data lines by day. Headers are added afterwards with add_headers_to_bins."""
+    # "sources" is a dict used as an ordered set (keeps chronological order of acquisitions)
+    split_dict = defaultdict(lambda: {"lines": [], "sources": {}})
     start_datetime = datetime.strptime(start_datetime, '%Y%m%d-%H%M%S')
 
     for line, source in data_records:
@@ -194,7 +226,7 @@ def split_data_by_day(data_records: list[tuple[str, str]], header_lines : list[s
 
         date_str = date_time_str[:8]  # YYYYMMDD
         split_dict[date_str]["lines"].append(line)
-        split_dict[date_str]["sources"].add(source)
+        split_dict[date_str]["sources"].setdefault(source)
 
     return dict(split_dict)
 
@@ -338,7 +370,7 @@ def run(ctx,
             continue
         logger.info("Number of acquisition data files named *_UsedForMerge_data.txt found: %s", len(data_files))
         
-        header_lines, data_records = concatenate_data_files(data_files, logger=logger)
+        header_lines, data_records, headers_by_source = concatenate_data_files(data_files, logger=logger)
         if not header_lines or not data_records:
             logger.warning("No mergeable data found in %s, skipping.", data_dir)
             continue
@@ -350,11 +382,13 @@ def run(ctx,
 
 
         if by_day:
-            split_dict = split_data_by_day(data_records, header_lines,current_start_datetime)
+            split_dict = split_data_by_day(data_records, current_start_datetime)
+            add_headers_to_bins(split_dict, headers_by_source, header_lines, logger=logger)
             merged_files = write_split_by_day_data(split_dict, data_dir, logger=logger,overwrite=overwrite)
 
         else:
-            split_dict = split_data(header_lines, data_records, time_step, current_start_datetime)
+            split_dict = split_data(data_records, time_step, current_start_datetime)
+            add_headers_to_bins(split_dict, headers_by_source, header_lines, logger=logger)
             merged_files = write_splitted_data(split_dict, data_dir, time_step, current_start_datetime, logger=logger,overwrite=overwrite)
         
         vig_list = [vig for vig in data_dir.rglob("*.vig") if "_Merged" not in str(vig)]

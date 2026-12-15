@@ -1,4 +1,6 @@
 import logging
+import shutil
+import zipfile
 from pathlib import Path
 import click
 from concurrent.futures import ThreadPoolExecutor
@@ -27,6 +29,27 @@ def rename_data_file_to_match_folder(dest: Path, logger: logging.Logger) -> None
     if data_files[0] != new_path:
         data_files[0].rename(new_path)
         logger.debug("Renamed %s -> %s", data_files[0].name, new_path.name)
+
+
+def zip_vignette_folders(dest: Path, logger: logging.Logger) -> None:
+    """Zip the numbered vignette subfolders (1/, 2/, ...) directly under dest into a single
+    images.zip (so that unzipping it lands directly on 1/, 2/, ... with the images inside),
+    then remove the original folders."""
+    vignette_dirs = sorted(d for d in dest.iterdir() if d.is_dir() and d.name.isdigit())
+    if not vignette_dirs:
+        logger.warning("No vignette folder found to zip in %s", dest)
+        return
+
+    zip_path = dest / "images.zip"
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        for vignette_dir in vignette_dirs:
+            for file in vignette_dir.rglob("*"):
+                if file.is_file():
+                    zf.write(file, arcname=file.relative_to(dest))
+
+    for vignette_dir in vignette_dirs:
+        shutil.rmtree(vignette_dir)
+    logger.debug("Zipped vignette folder(s) %s into %s", [d.name for d in vignette_dirs], zip_path.name)
 
 
 def run(ctx,
@@ -82,6 +105,7 @@ def run(ctx,
         result = copy_acquisition_folder(folder, dest, logger=logger, overwrite=overwrite)
         if result in ("copied", "replaced"):
             rename_data_file_to_match_folder(dest, logger)
+            zip_vignette_folders(dest, logger)
         return result
 
     with ThreadPoolExecutor(max_workers=threads) as executor:

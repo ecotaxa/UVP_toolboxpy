@@ -38,7 +38,7 @@ def run(ctx,
         )
 
 
-        header_lines, data_records = concatenate_data_files(data_files, logger=logger)
+        header_lines, data_records, _ = concatenate_data_files(data_files, logger=logger)
         if not header_lines or not data_records:
             click.echo(f"No data found in any files of {data_dir}, skipping.")
             continue
